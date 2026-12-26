@@ -2,8 +2,8 @@
 //!
 //! Binary resolution order:
 //! 1. `MUSTARDY_FFMPEG` / `MUSTARDY_FFPROBE` env vars
-//! 2. Bundled sidecar dirs (`<exe>/`, `<exe>/binaries/`, `src-tauri/binaries/`)
-//! 3. Dev npm `ffmpeg-static` / `ffprobe-static`
+//! 2. Colocated dirs (`<exe>/`, `<exe>/binaries/`)
+//! 3. User-space data dir (`~/.local/share/mustardy/bin/` or `%LOCALAPPDATA%\mustardy\bin`)
 //! 4. Bare binary name on `PATH`
 
 use std::io::{BufRead, BufReader, Read};
@@ -18,7 +18,7 @@ use crate::{
 };
 
 const SINGLE_PASS_MAX_SEGS: usize = 48;
-const CHUNK_SEGS: usize = 40;
+const CHUNK_SEGS: usize = 16;
 
 const TRIPLE: &str = {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -81,12 +81,12 @@ pub fn cleanup_registered_temp_dirs() {
     }
 }
 
-struct TempDirGuard {
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn create(preferred_parent: Option<&Path>, explicit_base: Option<&Path>) -> CoreResult<Self> {
+    pub(crate) fn create(preferred_parent: Option<&Path>, explicit_base: Option<&Path>) -> CoreResult<Self> {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!(".mustardy-tmp-{}-{seq}", std::process::id());
         let candidates: Vec<PathBuf> = [
@@ -122,7 +122,7 @@ impl TempDirGuard {
         })))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -166,6 +166,9 @@ fn resolve_bin_uncached(name: &str) -> String {
             dirs.push(dir.join("binaries"));
         }
     }
+    if let Some(data_dir) = user_bin_dir() {
+        dirs.push(data_dir);
+    }
     for dir in &dirs {
         for cand in [&tripled, &plain] {
             let p = dir.join(cand);
@@ -178,6 +181,26 @@ fn resolve_bin_uncached(name: &str) -> String {
     }
     crate::log::debug(&format!("resolve {name}: PATH:{name}"));
     name.to_string()
+}
+
+fn user_bin_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return Some(PathBuf::from(local).join("mustardy").join("bin"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("mustardy").join("bin"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".local/share/mustardy/bin"));
+        }
+    }
+    None
 }
 
 pub fn resolve_bin(name: &str) -> String {
@@ -223,19 +246,10 @@ pub fn binary_version(name: &str) -> CoreResult<String> {
 fn supports_fps_mode() -> bool {
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| {
-        let ffmpeg = resolve_bin("ffmpeg");
-        let out = Command::new(&ffmpeg)
-            .args(["-hide_banner", "-h", "full"])
-            .stdin(Stdio::null())
-            .output();
-        match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout);
-                if s.contains("fps_mode") {
-                    true
-                } else {
-                    !s.contains("-vsync")
-                }
+        match binary_version("ffmpeg") {
+            Ok(ver) => {
+                // FFmpeg 4.x and earlier only had -vsync; 5.1+ and git builds (n5..n9, N-...) support -fps_mode
+                !ver.contains("version 4.") && !ver.contains("version n4.") && !ver.contains("version 3.")
             }
             Err(_) => true,
         }
@@ -250,52 +264,79 @@ fn cfr_args() -> [String; 2] {
     }
 }
 
+fn first_vaapi_device() -> &'static str {
+    for dev in [
+        "/dev/dri/renderD128",
+        "/dev/dri/renderD129",
+        "/dev/dri/renderD130",
+        "/dev/dri/renderD131",
+    ] {
+        if Path::new(dev).exists() {
+            return dev;
+        }
+    }
+    "/dev/dri/renderD128"
+}
+
 /// List hardware H.264 encoders compiled into the resolved FFmpeg binary.
 pub fn listed_hw_encoders() -> Vec<String> {
-    let ffmpeg = resolve_bin("ffmpeg");
-    let Ok(out) = Command::new(&ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let preferred: &[&str] = if cfg!(target_os = "macos") {
-        &["h264_videotoolbox"]
-    } else if cfg!(windows) {
-        &["h264_nvenc", "h264_amf", "h264_qsv"]
-    } else {
-        &["h264_nvenc", "h264_vaapi", "h264_qsv", "h264_amf"]
-    };
-    preferred
-        .iter()
-        .filter(|&&enc| text.lines().any(|l| l.split_whitespace().nth(1) == Some(enc)))
-        .map(|&enc| enc.to_string())
-        .collect()
+    static LISTED: OnceLock<Vec<String>> = OnceLock::new();
+    LISTED
+        .get_or_init(|| {
+            let ffmpeg = resolve_bin("ffmpeg");
+            let Ok(out) = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .output()
+            else {
+                return Vec::new();
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            let preferred: &[&str] = if cfg!(target_os = "macos") {
+                &["h264_videotoolbox"]
+            } else if cfg!(windows) {
+                &["h264_nvenc", "h264_amf", "h264_qsv"]
+            } else {
+                &["h264_nvenc", "h264_vaapi", "h264_qsv", "h264_amf", "h264_vulkan"]
+            };
+            preferred
+                .iter()
+                .filter(|&&enc| text.lines().any(|l| l.split_whitespace().nth(1) == Some(enc)))
+                .map(|&enc| enc.to_string())
+                .collect()
+        })
+        .clone()
 }
 
 /// Probe whether a specific encoder actually initializes on this machine's hardware.
 pub fn probe_encoder_works(encoder: &str) -> bool {
     let ffmpeg = resolve_bin("ffmpeg");
-    let mut args = vec![
-        s("-hide_banner"),
-        s("-v"),
-        s("error"),
+    let mut args = vec![s("-hide_banner"), s("-v"), s("error")];
+    if encoder == "h264_vulkan" {
+        args.extend([
+            s("-init_hw_device"),
+            s("vulkan=vk:0"),
+            s("-filter_hw_device"),
+            s("vk"),
+        ]);
+    }
+    args.extend([
         s("-f"),
         s("lavfi"),
         s("-i"),
-        s("color=c=black:s=128x128:d=0.05:r=30"),
+        s("color=c=black:s=256x256:d=0.05:r=30"),
         s("-frames:v"),
         s("1"),
-    ];
+    ]);
     if encoder == "h264_vaapi" {
         args.extend([
             s("-vaapi_device"),
-            s("/dev/dri/renderD128"),
+            s(first_vaapi_device()),
             s("-vf"),
             s("format=nv12,hwupload"),
         ]);
+    } else if encoder == "h264_vulkan" {
+        args.extend([s("-vf"), s("format=nv12,hwupload")]);
     }
     args.extend([s("-c:v"), s(encoder), s("-f"), s("null"), s("-")]);
     Command::new(&ffmpeg)
@@ -311,8 +352,22 @@ pub fn probe_encoder_works(encoder: &str) -> bool {
 pub fn detect_working_hw_encoder() -> Option<String> {
     static HW: OnceLock<Option<String>> = OnceLock::new();
     HW.get_or_init(|| {
-        for enc in listed_hw_encoders() {
-            if probe_encoder_works(&enc) {
+        let listed = listed_hw_encoders();
+        if listed.is_empty() {
+            return None;
+        }
+        let results: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = listed
+                .iter()
+                .map(|enc| scope.spawn(|| probe_encoder_works(enc)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        });
+        for (enc, ok) in listed.into_iter().zip(results) {
+            if ok {
                 crate::log::debug(&format!("detected working hw encoder: {enc}"));
                 return Some(enc);
             }
@@ -322,7 +377,14 @@ pub fn detect_working_hw_encoder() -> Option<String> {
     .clone()
 }
 
-fn video_encoder_args(opts: &ExportOptions) -> (String, Vec<String>, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HwUpload {
+    None,
+    Vaapi,
+    Vulkan,
+}
+
+fn video_encoder_args(opts: &ExportOptions) -> (String, Vec<String>, HwUpload) {
     let chosen = match &opts.codec {
         VideoCodec::Software => "libx264".to_string(),
         VideoCodec::Hardware => {
@@ -332,7 +394,11 @@ fn video_encoder_args(opts: &ExportOptions) -> (String, Vec<String>, bool) {
     };
     let crf = opts.crf.clamp(0, 51);
     let mut args = Vec::new();
-    let is_vaapi = chosen == "h264_vaapi";
+    let hw_upload = match chosen.as_str() {
+        "h264_vaapi" => HwUpload::Vaapi,
+        "h264_vulkan" => HwUpload::Vulkan,
+        _ => HwUpload::None,
+    };
     match chosen.as_str() {
         "libx264" | "libx265" => {
             args.extend([
@@ -370,7 +436,7 @@ fn video_encoder_args(opts: &ExportOptions) -> (String, Vec<String>, bool) {
                 s("yuv420p"),
             ]);
         }
-        "h264_vaapi" => {
+        "h264_vaapi" | "h264_vulkan" => {
             args.extend([s("-c:v"), chosen.clone(), s("-qp"), crf.to_string()]);
         }
         "h264_qsv" => {
@@ -394,7 +460,7 @@ fn video_encoder_args(opts: &ExportOptions) -> (String, Vec<String>, bool) {
             ]);
         }
     }
-    (chosen, args, is_vaapi)
+    (chosen, args, hw_upload)
 }
 
 // ---------- process execution & diagnostics ----------
@@ -411,17 +477,11 @@ fn run(cmd: &str, args: &[String]) -> CoreResult<(String, String)> {
     if out.status.success() {
         Ok((stdout, stderr))
     } else {
-        let mut msg = if stderr.trim().is_empty() {
+        let msg = if stderr.trim().is_empty() {
             format!("{cmd} exited {}", out.status)
         } else {
             ffmpeg_error_line(&stderr)
         };
-        if msg.contains("code signature")
-            || msg.contains("libavdevice")
-            || msg.contains("mapped file")
-        {
-            msg = format!("{msg} — use bundled ffmpeg/ffprobe (check src-tauri/binaries/)");
-        }
         Err(CoreError::coded("FFMPEG_ERROR", msg))
     }
 }
@@ -598,6 +658,9 @@ pub fn ffmpeg_error_line(stderr: &str) -> String {
 // ---------- probe & streaming envelope ----------
 
 pub fn probe(file_path: &str) -> CoreResult<VideoMeta> {
+    if let Some(fast) = crate::mp4::probe_fast(file_path) {
+        return Ok(fast);
+    }
     let ffprobe = resolve_bin("ffprobe");
     let (stdout, _) = run(
         &ffprobe,
@@ -708,6 +771,9 @@ fn eval_frac(v: &str) -> f64 {
 /// Stream 16 kHz mono f32 PCM from FFmpeg and compute 20 ms RMS windows in
 /// O(1) memory (~4 KB buffer instead of buffering hundreds of MB of raw PCM).
 pub fn audio_envelope(file_path: &str) -> CoreResult<AudioEnvelope> {
+    if let Some(native) = crate::audio_dsp::decode_audio_envelope_native(file_path) {
+        return Ok(native);
+    }
     let ffmpeg = resolve_bin("ffmpeg");
     const SR: usize = 16_000;
     const HOP_SAMPLES: usize = 320; // 20 ms @ 16 kHz
@@ -722,6 +788,8 @@ pub fn audio_envelope(file_path: &str) -> CoreResult<AudioEnvelope> {
             "-i",
             file_path,
             "-vn",
+            "-sn",
+            "-dn",
             "-ac",
             "1",
             "-ar",
@@ -877,137 +945,6 @@ pub fn kept_segments(duration: f64, cuts: &[Change]) -> Vec<Seg> {
     keep
 }
 
-fn esc_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('\'', "\u{2019}")
-        .replace(':', "\\:")
-        .replace('%', "%%")
-}
-
-fn en(c: &Change) -> String {
-    format!("enable='between(t,{:.3},{:.3})'", c.start, c.end)
-}
-
-fn overlay_filter(c: &Change, font: &str) -> String {
-    let start = format!("{:.3}", c.start);
-    let end = format!("{:.3}", c.end);
-    let text = esc_text(c.text.as_deref().unwrap_or(""));
-    let font = if font.is_empty() {
-        String::new()
-    } else {
-        format!(":fontfile={font}")
-    };
-    match c.style.as_deref().unwrap_or("youtube") {
-        "minimal" => format!("drawtext=text='{text}'{font}:fontsize=h*0.045:fontcolor=white:x=(w-text_w)/2:y=h*0.86:shadowcolor=black@0.6:shadowx=0:shadowy=2:enable='between(t,{start},{end})'"),
-        "bold-caption" => format!("drawtext=text='{text}'{font}:fontsize=h*0.07:fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2:y=h*0.78:enable='between(t,{start},{end})'"),
-        _ => format!("drawtext=text='{text}'{font}:fontsize=h*0.078:fontcolor=0xFFE566:borderw=6:bordercolor=black:x=(w-text_w)/2:y=h*0.76:enable='between(t,{start},{end})'"),
-    }
-}
-
-fn pan_crop_expr(pans: &[Change]) -> Option<(String, String, String)> {
-    if pans.is_empty() {
-        return None;
-    }
-    let mut x = "(iw-ow)/2".to_string();
-    for p in pans.iter().rev() {
-        let t0 = format!("{:.3}", p.start);
-        let t1 = format!("{:.3}", p.end);
-        let span = format!("{:.3}", (p.end - p.start).max(0.01));
-        let kind = p.pan.as_ref().map(|p| p.kind.as_str()).unwrap_or("zoom-in");
-        let part = match kind {
-            "pan-left" => format!("if(between(t,{t0},{t1}),(iw-ow)*(1-(t-{t0})/{span})"),
-            "pan-right" => format!("if(between(t,{t0},{t1}),(iw-ow)*((t-{t0})/{span})"),
-            _ => format!("if(between(t,{t0},{t1}),(iw-ow)/2"),
-        };
-        x = format!("{part},{x})");
-    }
-    let mut y = "(ih-oh)/2".to_string();
-    for p in pans.iter().rev() {
-        let t0 = format!("{:.3}", p.start);
-        let t1 = format!("{:.3}", p.end);
-        let span = format!("{:.3}", (p.end - p.start).max(0.01));
-        let kind = p.pan.as_ref().map(|p| p.kind.as_str()).unwrap_or("zoom-in");
-        let part = match kind {
-            "zoom-in" => format!("if(between(t,{t0},{t1}),(ih-oh)*((t-{t0})/{span})*0.35"),
-            "zoom-out" => format!("if(between(t,{t0},{t1}),(ih-oh)*(1-(t-{t0})/{span})*0.35"),
-            _ => format!("if(between(t,{t0},{t1}),(ih-oh)/2"),
-        };
-        y = format!("{part},{y})");
-    }
-    let mut z = "1".to_string();
-    for p in pans.iter().rev() {
-        let t0 = format!("{:.3}", p.start);
-        let t1 = format!("{:.3}", p.end);
-        let span = format!("{:.3}", (p.end - p.start).max(0.01));
-        let kind = p.pan.as_ref().map(|p| p.kind.as_str()).unwrap_or("zoom-in");
-        let part = match kind {
-            "zoom-out" => format!("if(between(t,{t0},{t1}),1.18-0.18*((t-{t0})/{span})"),
-            "zoom-in" => format!("if(between(t,{t0},{t1}),1+0.18*((t-{t0})/{span})"),
-            _ => format!("if(between(t,{t0},{t1}),1.12"),
-        };
-        z = format!("{part},{z})");
-    }
-    Some((x, y, z))
-}
-
-fn pick_font() -> String {
-    let candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Impact.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ];
-    candidates
-        .iter()
-        .find(|p| exists(Path::new(p)))
-        .map(|p| p.to_string())
-        .unwrap_or_default()
-}
-
-fn remap(list: &[Change], seg: Seg) -> Vec<Change> {
-    list.iter()
-        .filter(|c| c.end > seg.start && c.start < seg.end)
-        .map(|c| {
-            let mut c = c.clone();
-            c.start = (c.start - seg.start).max(0.0);
-            c.end = c.end.min(seg.end) - seg.start;
-            c
-        })
-        .collect()
-}
-
-fn fx_filters(c: &Change) -> Vec<String> {
-    match c.kind.as_str() {
-        "shake" => vec![format!(
-            "crop=iw/1.08:ih/1.08:'(iw-ow)/2+18*sin(22*t)':'(ih-oh)/2+14*cos(19*t)':{}",
-            en(c)
-        )],
-        "tilt" => vec![format!("rotate=-0.12:fillcolor=black:{}", en(c))],
-        "flash" => vec![format!("eq=brightness=0.7:{}", en(c))],
-        "bounce" | "punch" => vec![format!(
-            "scale=iw*1.16:ih*1.16,crop=iw/1.16:ih/1.16:{}",
-            en(c)
-        )],
-        "glitch" => vec![format!("hue=h=35:s=2:{}", en(c))],
-        "spotlight" => vec![format!("vignette=PI/4:{}", en(c))],
-        _ => vec![],
-    }
-}
-
-fn textcard_filters(c: &Change, font: &str) -> Vec<String> {
-    let text = esc_text(c.text.as_deref().unwrap_or("NOPE"));
-    let font = if font.is_empty() {
-        String::new()
-    } else {
-        format!(":fontfile={font}")
-    };
-    vec![
-        format!("drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:{}", en(c)),
-        format!("drawtext=text='{text}'{font}:fontsize=h*0.12:fontcolor=0xFFE566:borderw=6:bordercolor=black:x=(w-text_w)/2:y=(h-text_h)/2:{}", en(c)),
-    ]
-}
-
 /// Build an FFmpeg `filter_complex` script for video+audio cuts with optional
 /// micro-fades and optional inline podcast normalization.
 fn build_video_cuts_filter(
@@ -1016,7 +953,7 @@ fn build_video_cuts_filter(
     total_duration: f64,
     crossfade_ms: f64,
     inline_norm: Option<f64>,
-    is_vaapi: bool,
+    hw_upload: HwUpload,
 ) -> String {
     let fade_s = (crossfade_ms / 1000.0).clamp(0.0, 0.05);
     let mut script = String::new();
@@ -1049,7 +986,7 @@ fn build_video_cuts_filter(
     }
 
     let n = segs.len();
-    if is_vaapi {
+    if hw_upload != HwUpload::None {
         script.push_str(&format!(
             "{concat_inputs}concat=n={n}:v=1:a=1[vcat][acat];\n[vcat]format=nv12,hwupload[vout]"
         ));
@@ -1114,7 +1051,7 @@ fn build_audio_cuts_filter(
 }
 
 /// Choose appropriate audio encoder flags for an output file extension.
-fn audio_codec_args_for_path(path: &Path) -> Vec<String> {
+pub(crate) fn audio_codec_args_for_path(path: &Path) -> Vec<String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1126,13 +1063,22 @@ fn audio_codec_args_for_path(path: &Path) -> Vec<String> {
         "flac" => vec![s("-c:a"), s("flac")],
         "ogg" | "opus" => vec![s("-c:a"), s("libopus"), s("-b:a"), s("160k")],
         "m4a" | "aac" | "mp4" | "mov" => {
-            vec![s("-c:a"), s("aac"), s("-b:a"), s("192k"), s("-ar"), s("48000")]
+            vec![
+                s("-c:a"),
+                s("aac"),
+                s("-aac_coder"),
+                s("fast"),
+                s("-b:a"),
+                s("192k"),
+                s("-ar"),
+                s("48000"),
+            ]
         }
-        _ => vec![s("-c:a"), s("aac"), s("-b:a"), s("192k")],
+        _ => vec![s("-c:a"), s("aac"), s("-aac_coder"), s("fast"), s("-b:a"), s("192k")],
     }
 }
 
-fn is_mp4_like(path: &Path) -> bool {
+pub(crate) fn is_mp4_like(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -1142,7 +1088,7 @@ fn is_mp4_like(path: &Path) -> bool {
     )
 }
 
-/// Backwards-compatible export entry point (used by Tauri shell).
+/// Export a video or audio project using default `ExportOptions`.
 pub fn export_project<F>(payload: &ExportPayload, progress: F) -> CoreResult<()>
 where
     F: FnMut(ExportProgress),
@@ -1154,6 +1100,20 @@ where
 /// crossfades, fast-copy mode, and concurrency.
 pub fn export_project_with_options<F>(
     payload: &ExportPayload,
+    opts: &ExportOptions,
+    progress: F,
+) -> CoreResult<()>
+where
+    F: FnMut(ExportProgress),
+{
+    let meta = probe(&payload.input)?;
+    export_project_with_meta_and_options(payload, &meta, opts, progress)
+}
+
+/// Export a video or audio project using pre-probed `VideoMeta` (avoids duplicate `ffprobe`).
+pub fn export_project_with_meta_and_options<F>(
+    payload: &ExportPayload,
+    meta: &VideoMeta,
     opts: &ExportOptions,
     progress: F,
 ) -> CoreResult<()>
@@ -1188,50 +1148,14 @@ where
     report(0, "Preparing export".into());
     let t0 = std::time::Instant::now();
 
-    let accepted: Vec<&Change> = payload
+    let cuts: Vec<Change> = payload
         .changes
         .iter()
-        .filter(|c| c.status == "accepted")
-        .collect();
-    let cuts: Vec<Change> = accepted
-        .iter()
-        .filter(|c| c.kind == "cut")
-        .map(|c| (*c).clone())
-        .collect();
-    let overlays: Vec<Change> = accepted
-        .iter()
-        .filter(|c| {
-            (c.kind == "overlay" || c.kind == "textcard" || c.kind == "impact") && c.text.is_some()
-        })
-        .map(|c| (*c).clone())
-        .collect();
-    let pans: Vec<Change> = accepted
-        .iter()
-        .filter(|c| c.kind == "pan")
-        .map(|c| (*c).clone())
-        .collect();
-    let fx: Vec<Change> = accepted
-        .iter()
-        .filter(|c| {
-            [
-                "shake",
-                "tilt",
-                "flash",
-                "bounce",
-                "glitch",
-                "spotlight",
-                "slow",
-                "fast",
-                "freeze",
-                "punch",
-            ]
-            .contains(&c.kind.as_str())
-        })
-        .map(|c| (*c).clone())
+        .filter(|c| c.status == "accepted" && c.kind == "cut")
+        .cloned()
         .collect();
 
     let ffmpeg = resolve_bin("ffmpeg");
-    let meta = probe(&payload.input)?;
     let out_path = Path::new(&payload.output);
     let tmp = TempDirGuard::create(out_path.parent(), opts.temp_dir.as_deref())?;
     let out_ext = out_path
@@ -1240,8 +1164,8 @@ where
         .unwrap_or(if meta.has_video { "mp4" } else { "m4a" });
     let staged_final = tmp.path().join(format!("final.{out_ext}"));
 
-    // 1. Normalize-only path (no cuts or visual edits).
-    if cuts.is_empty() && overlays.is_empty() && pans.is_empty() && fx.is_empty() {
+    // 1. Normalize-only path (no cuts).
+    if cuts.is_empty() {
         if !payload.normalize {
             return Err(CoreError::coded(
                 "NOTHING_TO_EXPORT",
@@ -1284,100 +1208,138 @@ where
             5,
             format!("Trimming audio ({} kept segment(s))", keep.len()),
         );
-        let inline_norm = payload.normalize.then_some(payload.normalize_amount);
-        if keep.len() <= SINGLE_PASS_MAX_SEGS {
-            let script = build_audio_cuts_filter(
+        let mut handled_native = false;
+        if let Some(decoded) = crate::audio_dsp::decode_audio_f32_native(&payload.input) {
+            report(30, "Processing audio".into());
+            let processed = crate::audio_dsp::trim_and_process_audio(
+                &decoded,
                 &keep,
-                meta.start_time,
                 payload.duration,
                 opts.crossfade_ms,
-                inline_norm,
+                payload.normalize,
+                payload.normalize_amount,
             );
-            let mut args = vec![
-                s("-y"),
-                s("-i"),
-                payload.input.clone(),
-                s("-filter_complex"),
-                script,
-                s("-map"),
-                s("[aout]"),
-                s("-vn"),
-            ];
-            args.extend(audio_codec_args_for_path(out_path));
-            if is_mp4_like(out_path) {
-                args.extend([s("-movflags"), s("+faststart")]);
+            let is_wav = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+            if is_wav {
+                report(80, "Writing WAV".into());
+                crate::audio_dsp::write_wav_pcm16(
+                    &staged_final,
+                    &processed,
+                    decoded.sample_rate,
+                    decoded.channels as u16,
+                )?;
+            } else {
+                report(75, "Encoding audio".into());
+                crate::audio_dsp::encode_audio_pcm_to_file(
+                    &ffmpeg,
+                    &processed,
+                    decoded.sample_rate,
+                    decoded.channels,
+                    &staged_final,
+                )?;
             }
-            args.push(staged_final.to_string_lossy().into_owned());
-            run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
-                let pct = 5 + (frac * 90.0).round() as u32;
-                report(pct, "Encoding audio".into());
-            })?;
-        } else {
-            // Chunk audio into lossless WAV pieces, then concat + final encode/norm once.
-            let chunks: Vec<&[Seg]> = keep.chunks(CHUNK_SEGS).collect();
-            let mut chunk_files: Vec<PathBuf> = Vec::with_capacity(chunks.len());
-            for (ci, chunk) in chunks.iter().enumerate() {
-                let cpath = tmp.path().join(format!("achunk-{ci}.wav"));
+            handled_native = true;
+        }
+
+        if !handled_native {
+            let inline_norm = payload.normalize.then_some(payload.normalize_amount);
+            if keep.len() <= SINGLE_PASS_MAX_SEGS {
                 let script = build_audio_cuts_filter(
-                    chunk,
+                    &keep,
                     meta.start_time,
                     payload.duration,
                     opts.crossfade_ms,
-                    None,
+                    inline_norm,
                 );
-                let seek = (chunk[0].start - 0.5).max(0.0);
-                let end_t = chunk.last().unwrap().end + 0.5;
-                run(
-                    &ffmpeg,
-                    &[
-                        s("-y"),
-                        s("-ss"),
-                        format!("{seek:.3}"),
-                        s("-to"),
-                        format!("{end_t:.3}"),
-                        s("-copyts"),
-                        s("-i"),
-                        payload.input.clone(),
-                        s("-filter_complex"),
-                        script,
-                        s("-map"),
-                        s("[aout]"),
-                        s("-vn"),
-                        s("-c:a"),
-                        s("pcm_s16le"),
-                        cpath.to_string_lossy().into_owned(),
-                    ],
-                )?;
-                chunk_files.push(cpath);
-                let pct = 5 + (((ci + 1) as f64 / chunks.len() as f64) * 75.0).round() as u32;
-                report(pct, format!("Trimmed audio chunk {}/{}", ci + 1, chunks.len()));
+                let mut args = vec![
+                    s("-y"),
+                    s("-i"),
+                    payload.input.clone(),
+                    s("-filter_complex"),
+                    script,
+                    s("-map"),
+                    s("[aout]"),
+                    s("-vn"),
+                ];
+                args.extend(audio_codec_args_for_path(out_path));
+                if is_mp4_like(out_path) {
+                    args.extend([s("-movflags"), s("+faststart")]);
+                }
+                args.push(staged_final.to_string_lossy().into_owned());
+                run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
+                    let pct = 5 + (frac * 90.0).round() as u32;
+                    report(pct, "Encoding audio".into());
+                })?;
+            } else {
+                // Chunk audio into lossless WAV pieces, then concat + final encode/norm once.
+                let chunks: Vec<&[Seg]> = keep.chunks(CHUNK_SEGS).collect();
+                let mut chunk_files: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    let cpath = tmp.path().join(format!("achunk-{ci}.wav"));
+                    let script = build_audio_cuts_filter(
+                        chunk,
+                        meta.start_time,
+                        payload.duration,
+                        opts.crossfade_ms,
+                        None,
+                    );
+                    let seek = (chunk[0].start - 0.5).max(0.0);
+                    let end_t = chunk.last().unwrap().end + 0.5;
+                    run(
+                        &ffmpeg,
+                        &[
+                            s("-y"),
+                            s("-ss"),
+                            format!("{seek:.3}"),
+                            s("-to"),
+                            format!("{end_t:.3}"),
+                            s("-copyts"),
+                            s("-i"),
+                            payload.input.clone(),
+                            s("-filter_complex"),
+                            script,
+                            s("-map"),
+                            s("[aout]"),
+                            s("-vn"),
+                            s("-c:a"),
+                            s("pcm_s16le"),
+                            cpath.to_string_lossy().into_owned(),
+                        ],
+                    )?;
+                    chunk_files.push(cpath);
+                    let pct = 5 + (((ci + 1) as f64 / chunks.len() as f64) * 75.0).round() as u32;
+                    report(pct, format!("Trimmed audio chunk {}/{}", ci + 1, chunks.len()));
+                }
+                let list_path = tmp.path().join("alist.txt");
+                let list = chunk_files
+                    .iter()
+                    .map(|p| format!("file '{}'", p.to_string_lossy().replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(&list_path, list)?;
+                let mut args = vec![
+                    s("-y"),
+                    s("-f"),
+                    s("concat"),
+                    s("-safe"),
+                    s("0"),
+                    s("-i"),
+                    list_path.to_string_lossy().into_owned(),
+                ];
+                if let Some(amount) = inline_norm {
+                    args.extend([s("-af"), podcast_af(amount)]);
+                }
+                args.extend(audio_codec_args_for_path(out_path));
+                if is_mp4_like(out_path) {
+                    args.extend([s("-movflags"), s("+faststart")]);
+                }
+                args.push(staged_final.to_string_lossy().into_owned());
+                report(85, "Finalizing audio".into());
+                run(&ffmpeg, &args)?;
             }
-            let list_path = tmp.path().join("alist.txt");
-            let list = chunk_files
-                .iter()
-                .map(|p| format!("file '{}'", p.to_string_lossy().replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&list_path, list)?;
-            let mut args = vec![
-                s("-y"),
-                s("-f"),
-                s("concat"),
-                s("-safe"),
-                s("0"),
-                s("-i"),
-                list_path.to_string_lossy().into_owned(),
-            ];
-            if let Some(amount) = inline_norm {
-                args.extend([s("-af"), podcast_af(amount)]);
-            }
-            args.extend(audio_codec_args_for_path(out_path));
-            if is_mp4_like(out_path) {
-                args.extend([s("-movflags"), s("+faststart")]);
-            }
-            args.push(staged_final.to_string_lossy().into_owned());
-            report(85, "Finalizing audio".into());
-            run(&ffmpeg, &args)?;
         }
 
         verify_media(&staged_final)?;
@@ -1388,10 +1350,24 @@ where
     }
 
     let fps = if meta.fps > 1.0 { meta.fps } else { 30.0 };
-    let cuts_only = overlays.is_empty() && pans.is_empty() && fx.is_empty();
 
-    // 3. Fast stream-copy mode (keyframe-snapped, cuts-only).
-    if cuts_only && opts.fast_copy {
+    // 3. Fast stream-copy mode (keyframe-snapped).
+    if opts.fast_copy {
+        if is_mp4_like(out_path)
+            && crate::smartcut::fast_copy_mp4(
+                &ffmpeg,
+                payload,
+                tmp.path(),
+                &staged_final,
+                &mut report,
+            )?
+        {
+            verify_media(&staged_final)?;
+            finalize_file(&staged_final, out_path)?;
+            report(100, "Export done".into());
+            crate::log::debug(&format!("export (fast-copy) done in {:.1?}", t0.elapsed()));
+            return Ok(());
+        }
         report(
             5,
             format!("Fast stream-copying {} segment(s)", keep.len()),
@@ -1466,367 +1442,271 @@ where
         return Ok(());
     }
 
-    // 4. Fast cuts-only video export (single-pass or chunked-parallel).
-    if cuts_only {
-        let (enc_name, enc_args, is_vaapi) = video_encoder_args(opts);
-        crate::log::debug(&format!(
-            "export: {} keep-segment(s) @ {:.2} fps using {enc_name}",
-            keep.len(),
-            fps
-        ));
-        report(
-            5,
-            format!(
-                "Exporting {} segment(s) @ {:.2} fps ({enc_name})",
-                keep.len(),
-                fps
-            ),
-        );
-
-        if keep.len() <= SINGLE_PASS_MAX_SEGS {
-            // ONE FFmpeg pass: trim + micro-fades + concat + inline norm + faststart!
-            let inline_norm = payload.normalize.then_some(payload.normalize_amount);
-            let script = build_video_cuts_filter(
-                &keep,
-                meta.start_time,
-                payload.duration,
-                opts.crossfade_ms,
-                inline_norm,
-                is_vaapi,
-            );
-
-            let mut args = vec![s("-y")];
-            if is_vaapi {
-                args.extend([s("-vaapi_device"), s("/dev/dri/renderD128")]);
+    // 4. Smart Cut (lossless interior GOP stream-copy + parallel boundary re-encode)
+    if opts.smart_cut && is_mp4_like(out_path) {
+        match crate::smartcut::smart_cut_mp4(
+            &ffmpeg,
+            payload,
+            opts,
+            tmp.path(),
+            &staged_final,
+            &mut report,
+        ) {
+            Ok(true) => {
+                verify_media(&staged_final)?;
+                finalize_file(&staged_final, out_path)?;
+                report(100, "Export done".into());
+                crate::log::debug(&format!("export (smart-cut) done in {:.1?}", t0.elapsed()));
+                return Ok(());
             }
-            args.extend([
-                s("-i"),
-                payload.input.clone(),
-                s("-filter_complex"),
-                script,
-                s("-map"),
-                s("[vout]"),
-                s("-map"),
-                s("[aout]"),
-                s("-r"),
-                format!("{fps:.3}"),
-            ]);
-            args.extend(cfr_args());
-            args.extend(enc_args);
-            args.extend(audio_codec_args_for_path(out_path));
-            if is_mp4_like(out_path) {
-                args.extend([s("-movflags"), s("+faststart")]);
+            Ok(false) => {
+                crate::log::debug("smart-cut ineligible, falling back to ffmpeg re-encode");
             }
-            args.push(staged_final.to_string_lossy().into_owned());
-
-            run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
-                let pct = 5 + (frac * 92.0).round() as u32;
-                report(pct, "Encoding video".into());
-            })?;
-        } else {
-            // Chunked parallel export: ~40 segments per chunk across N workers,
-            // using lossless PCM audio inside MKV chunks when normalizing so AAC
-            // is only encoded ONCE at the end.
-            let chunks: Vec<&[Seg]> = keep.chunks(CHUNK_SEGS).collect();
-            let total_chunks = chunks.len();
-            let workers = if opts.jobs == 0 {
-                std::thread::available_parallelism()
-                    .map(|n| (n.get() / 2).max(1))
-                    .unwrap_or(2)
-                    .clamp(1, 4)
-            } else {
-                opts.jobs.clamp(1, 8)
-            }
-            .min(total_chunks);
-
-            let chunk_ext = if payload.normalize { "mkv" } else { "mp4" };
-            let next_idx = AtomicUsize::new(0);
-            let done_count = AtomicUsize::new(0);
-            let first_err: Mutex<Option<CoreError>> = Mutex::new(None);
-            let (tx, rx) = std::sync::mpsc::channel::<usize>();
-
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next_idx = &next_idx;
-                    let done_count = &done_count;
-                    let first_err = &first_err;
-                    let tx = tx.clone();
-                    let chunks = &chunks;
-                    let enc_args = &enc_args;
-                    let ffmpeg = &ffmpeg;
-                    let tmp_path = tmp.path();
-                    scope.spawn(move || loop {
-                        if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
-                            break;
-                        }
-                        let ci = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if ci >= total_chunks {
-                            break;
-                        }
-                        let chunk = chunks[ci];
-                        let chunk_path = tmp_path.join(format!("chunk-{ci:04}.{chunk_ext}"));
-                        let script = build_video_cuts_filter(
-                            chunk,
-                            meta.start_time,
-                            payload.duration,
-                            opts.crossfade_ms,
-                            None,
-                            is_vaapi,
-                        );
-                        let seek = (chunk[0].start - 1.5).max(0.0);
-                        let end_t = (chunk.last().unwrap().end + 1.0).min(payload.duration + 1.0);
-                        let mut args = vec![s("-y")];
-                        if is_vaapi {
-                            args.extend([s("-vaapi_device"), s("/dev/dri/renderD128")]);
-                        }
-                        args.extend([
-                            s("-ss"),
-                            format!("{seek:.3}"),
-                            s("-to"),
-                            format!("{end_t:.3}"),
-                            s("-copyts"),
-                            s("-i"),
-                            payload.input.clone(),
-                            s("-filter_complex"),
-                            script,
-                            s("-map"),
-                            s("[vout]"),
-                            s("-map"),
-                            s("[aout]"),
-                            s("-r"),
-                            format!("{fps:.3}"),
-                        ]);
-                        args.extend(cfr_args());
-                        args.extend(enc_args.iter().cloned());
-                        if payload.normalize {
-                            args.extend([s("-c:a"), s("pcm_s16le"), s("-ar"), s("48000")]);
-                        } else {
-                            args.extend(audio_codec_args_for_path(out_path));
-                        }
-                        args.push(chunk_path.to_string_lossy().into_owned());
-
-                        if let Err(e) = run(ffmpeg, &args) {
-                            let mut g = first_err.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            break;
-                        }
-                        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        let _ = tx.send(done);
-                    });
-                }
-                drop(tx);
-                for done in rx {
-                    let pct = 5 + ((done as f64 / total_chunks as f64) * 80.0).round() as u32;
-                    report(pct, format!("Encoded chunk {done}/{total_chunks}"));
-                }
-            });
-
-            if let Some(err) = first_err.into_inner().ok().flatten() {
-                return Err(err);
-            }
-
-            let list_path = tmp.path().join("list.txt");
-            let list = (0..total_chunks)
-                .map(|ci| {
-                    let p = tmp.path().join(format!("chunk-{ci:04}.{chunk_ext}"));
-                    format!("file '{}'", p.to_string_lossy().replace('\'', "'\\''"))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&list_path, list)?;
-
-            if payload.normalize {
-                report(88, "Joining chunks and normalizing audio".into());
-                let af = podcast_af(payload.normalize_amount);
-                let mut args = vec![
-                    s("-y"),
-                    s("-f"),
-                    s("concat"),
-                    s("-safe"),
-                    s("0"),
-                    s("-i"),
-                    list_path.to_string_lossy().into_owned(),
-                    s("-c:v"),
-                    s("copy"),
-                    s("-af"),
-                    af,
-                ];
-                args.extend(audio_codec_args_for_path(out_path));
-                if is_mp4_like(out_path) {
-                    args.extend([s("-movflags"), s("+faststart")]);
-                }
-                args.push(staged_final.to_string_lossy().into_owned());
-                run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
-                    let pct = 88 + (frac * 10.0).round() as u32;
-                    report(pct, "Joining & normalizing".into());
-                })?;
-            } else {
-                report(90, "Joining chunks".into());
-                let mut args = vec![
-                    s("-y"),
-                    s("-f"),
-                    s("concat"),
-                    s("-safe"),
-                    s("0"),
-                    s("-i"),
-                    list_path.to_string_lossy().into_owned(),
-                    s("-c"),
-                    s("copy"),
-                ];
-                if is_mp4_like(out_path) {
-                    args.extend([s("-movflags"), s("+faststart")]);
-                }
-                args.push(staged_final.to_string_lossy().into_owned());
-                run(&ffmpeg, &args)?;
+            Err(e) => {
+                crate::log::debug(&format!("smart-cut fallback ({e})"));
             }
         }
-
-        verify_media(&staged_final)?;
-        finalize_file(&staged_final, out_path)?;
-        report(100, "Export done".into());
-        crate::log::debug(&format!("export done in {:.1?}", t0.elapsed()));
-        return Ok(());
     }
 
-    // 5. Legacy per-segment path when desktop overlays/pans/FX are present.
+    // 5. Full video re-encode (single-pass or chunked-parallel).
+    let (enc_name, enc_args, hw_upload) = video_encoder_args(opts);
     crate::log::debug(&format!(
-        "export (fx): {} keep-segment(s) @ {:.2} fps",
+        "export: {} keep-segment(s) @ {:.2} fps using {enc_name}",
         keep.len(),
         fps
     ));
     report(
         5,
-        format!("Exporting {} keep-segment(s) @ {:.2} fps", keep.len(), fps),
+        format!(
+            "Exporting {} segment(s) @ {:.2} fps ({enc_name})",
+            keep.len(),
+            fps
+        ),
     );
-    let font = pick_font();
-    let mut parts: Vec<PathBuf> = Vec::new();
-    let (_, enc_args, _) = video_encoder_args(opts);
 
-    for (i, seg) in keep.iter().enumerate() {
-        let seg_path = tmp.path().join(format!("seg-{i}.mp4"));
-        let mut vf: Vec<String> = Vec::new();
+    let prefer_chunked = keep.len() > SINGLE_PASS_MAX_SEGS
+        || (keep.len() > 4 && expected_dur < payload.duration * 0.8);
 
-        let local_pans: Vec<Change> = pans
-            .iter()
-            .filter(|p| p.end > seg.start && p.start < seg.end)
-            .map(|p| {
-                let mut p = p.clone();
-                p.start = (p.start - seg.start).max(0.0);
-                p.end = p.end.min(seg.end) - seg.start;
-                p
-            })
-            .collect();
-        if let Some((x, y, _z)) = pan_crop_expr(&local_pans) {
-            vf.push(s("scale=iw*1.2:ih*1.2"));
-            vf.push(format!("crop=iw/1.2:ih/1.2:{x}:{y}"));
-        }
-        for f in remap(&fx, *seg) {
-            vf.extend(fx_filters(&f));
-        }
-        for o in remap(&overlays, *seg) {
-            if o.kind == "textcard" || o.kind == "impact" {
-                vf.extend(textcard_filters(&o, &font));
-            } else {
-                vf.push(overlay_filter(&o, &font));
-            }
-        }
+    if !prefer_chunked {
+        // ONE FFmpeg pass: trim + micro-fades + concat + inline norm + faststart!
+        let inline_norm = payload.normalize.then_some(payload.normalize_amount);
+        let script = build_video_cuts_filter(
+            &keep,
+            meta.start_time,
+            payload.duration,
+            opts.crossfade_ms,
+            inline_norm,
+            hw_upload,
+        );
 
-        let local_fx = remap(&fx, *seg);
-        let speed = local_fx
-            .iter()
-            .find(|f| f.kind == "slow" || f.kind == "fast" || f.kind == "freeze");
-        let rate = match speed.map(|f| f.kind.as_str()) {
-            Some("slow") => speed.and_then(|f| f.rate).unwrap_or(0.5),
-            Some("fast") => speed.and_then(|f| f.rate).unwrap_or(1.8),
-            _ => 1.0,
-        };
-        if let Some(sp) = speed {
-            if sp.kind != "freeze" {
-                vf.push(format!("setpts=PTS/{rate}"));
-            } else {
-                vf.push(s("tblend=all_mode=average"));
-                vf.push(s("framestep=2"));
-            }
+        let mut args = vec![s("-y")];
+        if hw_upload == HwUpload::Vaapi {
+            args.extend([s("-vaapi_device"), s(first_vaapi_device())]);
+        } else if hw_upload == HwUpload::Vulkan {
+            args.extend([
+                s("-init_hw_device"),
+                s("vulkan=vk:0"),
+                s("-filter_hw_device"),
+                s("vk"),
+            ]);
         }
-
-        let mut args = vec![
-            s("-y"),
-            s("-ss"),
-            format!("{}", seg.start),
-            s("-to"),
-            format!("{}", seg.end),
+        args.extend([
             s("-i"),
             payload.input.clone(),
-        ];
-        if !vf.is_empty() {
-            args.push(s("-vf"));
-            args.push(
-                vf.into_iter()
-                    .filter(|x| !x.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-        if let Some(sp) = speed {
-            if sp.kind != "freeze" {
-                let tempo = rate.clamp(0.5, 2.0);
-                args.push(s("-af"));
-                args.push(format!("atempo={tempo}"));
-            }
-        }
-        args.extend([s("-r"), format!("{fps:.3}")]);
+            s("-filter_complex"),
+            script,
+            s("-map"),
+            s("[vout]"),
+            s("-map"),
+            s("[aout]"),
+            s("-r"),
+            format!("{fps:.3}"),
+        ]);
         args.extend(cfr_args());
-        args.extend(enc_args.iter().cloned());
+        args.extend(enc_args);
         args.extend(audio_codec_args_for_path(out_path));
-        args.push(seg_path.to_string_lossy().into_owned());
-        run(&ffmpeg, &args)?;
-        parts.push(seg_path);
-        let pct = 5 + (((i + 1) as f64 / keep.len().max(1) as f64) * 85.0).round() as u32;
-        report(pct, format!("Encoded segment {}/{}", i + 1, keep.len()));
-    }
+        if is_mp4_like(out_path) {
+            args.extend([s("-movflags"), s("+faststart")]);
+        }
+        args.push(staged_final.to_string_lossy().into_owned());
 
-    report(92, "Joining segments".into());
-    let list_path = tmp.path().join("list.txt");
-    let list = parts
-        .iter()
-        .map(|p| format!("file '{}'", p.to_string_lossy().replace('\'', "'\\''")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&list_path, list)?;
-    let joined = tmp.path().join(format!("joined.{out_ext}"));
-    run(
-        &ffmpeg,
-        &[
-            s("-y"),
-            s("-f"),
-            s("concat"),
-            s("-safe"),
-            s("0"),
-            s("-i"),
-            list_path.to_string_lossy().into_owned(),
-            s("-c"),
-            s("copy"),
-            s("-movflags"),
-            s("+faststart"),
-            joined.to_string_lossy().into_owned(),
-        ],
-    )?;
-
-    if payload.normalize {
-        report(96, "Normalizing audio".into());
-        apply_podcast_norm_file(
-            &ffmpeg,
-            &joined,
-            &staged_final,
-            true,
-            payload.normalize_amount,
-            expected_dur,
-            |_| {},
-        )?;
+        run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
+            let pct = 5 + (frac * 92.0).round() as u32;
+            report(pct, "Encoding video".into());
+        })?;
     } else {
-        finalize_file(&joined, &staged_final)?;
+        // Chunked parallel export: ~16 segments per chunk across N workers,
+        // using lossless PCM audio inside MKV chunks when normalizing so AAC
+        // is only encoded ONCE at the end.
+        let chunk_size = if keep.len() <= 24 {
+            keep.len().div_ceil(4).max(1)
+        } else {
+            CHUNK_SEGS
+        };
+        let chunks: Vec<&[Seg]> = keep.chunks(chunk_size).collect();
+        let total_chunks = chunks.len();
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let workers = if opts.jobs == 0 {
+            cpus.clamp(1, 6)
+        } else {
+            opts.jobs.clamp(1, 8)
+        }
+        .min(total_chunks);
+        let threads_per_worker = (cpus / workers.max(1)).max(1);
+
+        let chunk_ext = if payload.normalize { "mkv" } else { "mp4" };
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let first_err: Mutex<Option<CoreError>> = Mutex::new(None);
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let done_count = &done_count;
+                let first_err = &first_err;
+                let tx = tx.clone();
+                let chunks = &chunks;
+                let enc_args = &enc_args;
+                let ffmpeg = &ffmpeg;
+                let tmp_path = tmp.path();
+                scope.spawn(move || loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                        break;
+                    }
+                    let ci = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if ci >= total_chunks {
+                        break;
+                    }
+                    let chunk = chunks[ci];
+                    let chunk_path = tmp_path.join(format!("chunk-{ci:04}.{chunk_ext}"));
+                    let script = build_video_cuts_filter(
+                        chunk,
+                        meta.start_time,
+                        payload.duration,
+                        opts.crossfade_ms,
+                        None,
+                        hw_upload,
+                    );
+                    let seek = (chunk[0].start - 1.5).max(0.0);
+                    let end_t = (chunk.last().unwrap().end + 1.0).min(payload.duration + 1.0);
+                    let mut args = vec![s("-y")];
+                    if hw_upload == HwUpload::Vaapi {
+                        args.extend([s("-vaapi_device"), s(first_vaapi_device())]);
+                    } else if hw_upload == HwUpload::Vulkan {
+                        args.extend([
+                            s("-init_hw_device"),
+                            s("vulkan=vk:0"),
+                            s("-filter_hw_device"),
+                            s("vk"),
+                        ]);
+                    }
+                    args.extend([
+                        s("-ss"),
+                        format!("{seek:.3}"),
+                        s("-to"),
+                        format!("{end_t:.3}"),
+                        s("-copyts"),
+                        s("-i"),
+                        payload.input.clone(),
+                        s("-filter_complex"),
+                        script,
+                        s("-map"),
+                        s("[vout]"),
+                        s("-map"),
+                        s("[aout]"),
+                        s("-r"),
+                        format!("{fps:.3}"),
+                        s("-threads"),
+                        threads_per_worker.to_string(),
+                    ]);
+                    args.extend(cfr_args());
+                    args.extend(enc_args.iter().cloned());
+                    if payload.normalize {
+                        args.extend([s("-c:a"), s("pcm_s16le"), s("-ar"), s("48000")]);
+                    } else {
+                        args.extend(audio_codec_args_for_path(out_path));
+                    }
+                    args.push(chunk_path.to_string_lossy().into_owned());
+
+                    if let Err(e) = run(ffmpeg, &args) {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                        break;
+                    }
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(done);
+                });
+            }
+            drop(tx);
+            for done in rx {
+                let pct = 5 + ((done as f64 / total_chunks as f64) * 80.0).round() as u32;
+                report(pct, format!("Encoded chunk {done}/{total_chunks}"));
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+
+        let list_path = tmp.path().join("list.txt");
+        let list = (0..total_chunks)
+            .map(|ci| {
+                let p = tmp.path().join(format!("chunk-{ci:04}.{chunk_ext}"));
+                format!("file '{}'", p.to_string_lossy().replace('\'', "'\\''"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&list_path, list)?;
+
+        if payload.normalize {
+            report(88, "Joining chunks and normalizing audio".into());
+            let af = podcast_af(payload.normalize_amount);
+            let mut args = vec![
+                s("-y"),
+                s("-f"),
+                s("concat"),
+                s("-safe"),
+                s("0"),
+                s("-i"),
+                list_path.to_string_lossy().into_owned(),
+                s("-c:v"),
+                s("copy"),
+                s("-af"),
+                af,
+            ];
+            args.extend(audio_codec_args_for_path(out_path));
+            if is_mp4_like(out_path) {
+                args.extend([s("-movflags"), s("+faststart")]);
+            }
+            args.push(staged_final.to_string_lossy().into_owned());
+            run_with_progress(&ffmpeg, &args, expected_dur, |frac| {
+                let pct = 88 + (frac * 10.0).round() as u32;
+                report(pct, "Joining & normalizing".into());
+            })?;
+        } else {
+            report(90, "Joining chunks".into());
+            let mut args = vec![
+                s("-y"),
+                s("-f"),
+                s("concat"),
+                s("-safe"),
+                s("0"),
+                s("-i"),
+                list_path.to_string_lossy().into_owned(),
+                s("-c"),
+                s("copy"),
+            ];
+            if is_mp4_like(out_path) {
+                args.extend([s("-movflags"), s("+faststart")]);
+            }
+            args.push(staged_final.to_string_lossy().into_owned());
+            run(&ffmpeg, &args)?;
+        }
     }
 
     verify_media(&staged_final)?;
@@ -1848,7 +1728,7 @@ pub fn podcast_af(amount: f64) -> String {
     let compress = 4.0 + a * 8.0;
     let lra = 9.0 - a * 4.0; // 9 … 5 LU
     format!(
-        "highpass=f=80,dynaudnorm=f=180:g=17:p=0.93:m={maxgain:.1}:r=0.16:s={compress:.1},loudnorm=I=-16:TP=-1.5:LRA={lra:.1}"
+        "highpass=f=80,dynaudnorm=f=180:g=17:p=0.93:m={maxgain:.1}:r=0.16:s={compress:.1}:b=1,loudnorm=I=-16:TP=-1.5:LRA={lra:.1}"
     )
 }
 
@@ -1890,6 +1770,16 @@ fn verify_media(path: impl AsRef<Path>) -> CoreResult<()> {
             "export produced an empty file",
         ));
     }
+    if let Some(fast_res) = crate::mp4::verify_media_fast(p) {
+        let dur = fast_res?;
+        crate::log::debug(&format!(
+            "export verify ok (fast): {:.2}s ({} bytes) {}",
+            dur,
+            file_size,
+            p.display()
+        ));
+        return Ok(());
+    }
     let meta = probe(&p.to_string_lossy())?;
     if meta.duration <= 0.0 || !meta.duration.is_finite() {
         return Err(CoreError::coded(
@@ -1923,14 +1813,25 @@ pub fn extract_range_frames(
             s("-v"),
             s("error"),
             s("-y"),
+            s("-skip_frame"),
+            s("noref"),
+            s("-skip_loop_filter"),
+            s("all"),
+            s("-flags2"),
+            s("fast"),
+            s("-threads"),
+            s("2"),
             s("-ss"),
             format!("{start:.3}"),
             s("-to"),
             format!("{end:.3}"),
             s("-i"),
             s(input),
+            s("-an"),
+            s("-sn"),
+            s("-dn"),
             s("-vf"),
-            format!("fps={fps:.3},scale={w}:{h}"),
+            format!("fps={fps:.3},scale={w}:{h}:flags=neighbor"),
             s("-f"),
             s("rawvideo"),
             s("-pix_fmt"),
@@ -1953,6 +1854,97 @@ pub fn extract_range_frames(
         .chunks_exact(frame_len)
         .map(|c| c.to_vec())
         .collect())
+}
+
+/// Extract raw RGB24 frames for a batch of `(idx, start, end, fps)` ranges in
+/// a single multi-output `ffmpeg` process.
+pub(crate) fn extract_ranges_frames_batched(
+    input: &str,
+    specs: &[(usize, f64, f64, f64)],
+    w: u32,
+    h: u32,
+) -> CoreResult<Vec<(usize, Vec<u8>)>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ffmpeg = resolve_bin("ffmpeg");
+    let tmp = TempDirGuard::create(None, None)?;
+
+    let run_batch = |use_hwaccel: bool| -> CoreResult<Vec<(usize, Vec<u8>)>> {
+        let mut args = vec![s("-hide_banner"), s("-v"), s("error"), s("-y")];
+        for &(_, start, end, _) in specs {
+            if use_hwaccel {
+                args.extend([s("-hwaccel"), s("auto")]);
+            } else {
+                args.extend([
+                    s("-skip_frame"),
+                    s("noref"),
+                    s("-skip_loop_filter"),
+                    s("all"),
+                    s("-flags2"),
+                    s("fast"),
+                ]);
+            }
+            args.extend([
+                s("-threads"),
+                s("2"),
+                s("-ss"),
+                format!("{start:.3}"),
+                s("-to"),
+                format!("{end:.3}"),
+                s("-i"),
+                s(input),
+            ]);
+        }
+        let mut out_paths = Vec::with_capacity(specs.len());
+        for (local_i, &(idx, _, _, fps)) in specs.iter().enumerate() {
+            let p = tmp.path().join(format!("r_{idx}.rgb"));
+            args.extend([
+                s("-map"),
+                format!("{local_i}:v:0"),
+                s("-an"),
+                s("-sn"),
+                s("-dn"),
+                s("-vf"),
+                format!("fps={fps:.3},scale={w}:{h}:flags=neighbor"),
+                s("-f"),
+                s("rawvideo"),
+                s("-pix_fmt"),
+                s("rgb24"),
+                p.to_string_lossy().into_owned(),
+            ]);
+            out_paths.push((idx, p));
+        }
+
+        let out = Command::new(&ffmpeg)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| CoreError::coded("FFMPEG_MISSING", format!("ffmpeg batch frames: {e}")))?;
+
+        if !out.status.success() {
+            return Err(CoreError::coded(
+                "FFMPEG_ERROR",
+                "ffmpeg batch frame extraction failed",
+            ));
+        }
+
+        let mut res = Vec::with_capacity(out_paths.len());
+        for (idx, p) in out_paths {
+            let bytes = std::fs::read(&p).unwrap_or_default();
+            res.push((idx, bytes));
+        }
+        Ok(res)
+    };
+
+    if specs.len() >= 8 {
+        if let Ok(res) = run_batch(true) {
+            return Ok(res);
+        }
+    }
+    run_batch(false)
 }
 
 #[cfg(test)]
@@ -1995,10 +1987,6 @@ Conversion failed!
                 label: "".into(),
                 rationale: "".into(),
                 origin: None,
-                text: None,
-                style: None,
-                pan: None,
-                rate: None,
             },
             Change {
                 id: "2".into(),
@@ -2009,10 +1997,6 @@ Conversion failed!
                 label: "".into(),
                 rationale: "".into(),
                 origin: None,
-                text: None,
-                style: None,
-                pan: None,
-                rate: None,
             },
         ];
         let keep = invert_cuts(10.0, &cuts);
@@ -2027,6 +2011,7 @@ Conversion failed!
     fn podcast_af_sanitizes_nan_and_bounds() {
         let nan_af = podcast_af(f64::NAN);
         assert!(!nan_af.contains("NaN"));
+        assert!(nan_af.contains(":b=1"));
         assert!(nan_af.contains("loudnorm=I=-16"));
 
         let hi_af = podcast_af(5.0);
@@ -2046,7 +2031,7 @@ Conversion failed!
                 end: 10.0,
             },
         ];
-        let f = build_video_cuts_filter(&segs, 0.0, 10.0, 8.0, Some(0.7), false);
+        let f = build_video_cuts_filter(&segs, 0.0, 10.0, 8.0, Some(0.7), HwUpload::None);
         assert!(f.contains("trim=start=0.000:end=2.000"));
         assert!(f.contains("afade=t=out"));
         assert!(f.contains("afade=t=in"));

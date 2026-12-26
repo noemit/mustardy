@@ -118,6 +118,9 @@ pub enum Command {
     /// Check FFmpeg/ffprobe installation, versions, hardware encoders, and config
     Doctor(DoctorCmd),
 
+    /// Emit machine-readable CLI, preset, exit-code, and plan-JSON schema for agents
+    Schema,
+
     /// Generate shell completion scripts
     Completions {
         /// Shell to generate completions for
@@ -220,6 +223,10 @@ pub struct EncodeArgs {
     /// Keyframe-snapped stream-copy mode (very fast drafts, less frame-accurate)
     #[arg(long)]
     pub fast_copy: bool,
+
+    /// Force full video re-encoding instead of Smart Cut stream-copying
+    #[arg(long)]
+    pub full_reencode: bool,
 
     /// Parallel worker threads for visual scan and chunked export (0 = auto)
     #[arg(short = 'j', long)]
@@ -445,6 +452,7 @@ pub fn run(args: &[String]) -> i32 {
         Command::Scan(cmd) => run_scan(cmd, &cfg, cli.quiet),
         Command::Apply(cmd) => run_apply(cmd, &cfg, cli.quiet),
         Command::Doctor(cmd) => run_doctor(cmd, cfg_path),
+        Command::Schema => run_schema(),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "mustardy", &mut std::io::stdout());
@@ -620,6 +628,9 @@ fn resolve_settings(
     if let Some(cf) = cfg.crossfade_ms {
         export.crossfade_ms = cf.max(0.0);
     }
+    if let Some(sc) = cfg.smart_cut {
+        export.smart_cut = sc;
+    }
     if let Some(j) = cfg.jobs {
         export.jobs = j;
     }
@@ -638,8 +649,12 @@ fn resolve_settings(
         }
         if let Some(codec) = &enc.codec {
             export.codec = VideoCodec::Custom(codec.clone());
+            export.smart_cut = false;
         } else if enc.hw {
             export.codec = VideoCodec::Hardware;
+        }
+        if enc.full_reencode {
+            export.smart_cut = false;
         }
         if let Some(crf) = enc.crf {
             export.crf = crf;
@@ -1124,7 +1139,7 @@ fn run_trim(mut cmd: TrimCmd, cfg: &UserConfig, quiet: bool) -> CoreResult<()> {
                 normalize: settings.normalize,
                 normalize_amount: settings.normalize_amount,
             };
-            ffmpeg::export_project_with_options(&payload, &settings.export, |p| {
+            ffmpeg::export_project_with_meta_and_options(&payload, &meta, &settings.export, |p| {
                 progress.update("export", p.progress, &p.label);
             })?;
 
@@ -1312,7 +1327,7 @@ fn run_apply(cmd: ApplyCmd, cfg: &UserConfig, quiet: bool) -> CoreResult<()> {
                 normalize: settings.normalize,
                 normalize_amount: settings.normalize_amount,
             };
-            ffmpeg::export_project_with_options(&payload, &settings.export, |p| {
+            ffmpeg::export_project_with_meta_and_options(&payload, &meta, &settings.export, |p| {
                 progress.update("export", p.progress, &p.label);
             })?;
         }
@@ -1349,14 +1364,79 @@ fn run_apply(cmd: ApplyCmd, cfg: &UserConfig, quiet: bool) -> CoreResult<()> {
     Ok(())
 }
 
+fn run_schema() -> CoreResult<()> {
+    let doc = serde_json::json!({
+        "name": "mustardy",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Fast offline CLI & agent tool that trims silences from video and audio using FFmpeg",
+        "schemaVersion": crate::plan::PLAN_SCHEMA_VERSION,
+        "recommendedAgentWorkflow": [
+            "mustardy scan <input> -o plan.json --json",
+            "inspect or edit plan.json (cuts / keeps)",
+            "mustardy apply plan.json -o <output> --json"
+        ],
+        "commands": {
+            "trim": {
+                "summary": "Trim silences from one or more video/audio files (default: Smart Cut for H.264 MP4/MOV, pure-Rust WAV)",
+                "flags": ["--output", "--out-dir", "--in-place", "--backup", "--skip-existing", "--plan", "--save-plan", "--format", "--preset", "--drop", "--min", "--pad", "--pad-before", "--pad-after", "--transition-margin", "--keep-edges", "--no-visual", "--max-visual-ranges", "--cut", "--srt", "--cut-words", "--normalize", "--no-normalize", "--normalize-amount", "--hw", "--codec", "--crf", "--encode-preset", "--crossfade", "--fast-copy", "--full-reencode", "--jobs", "--dry-run", "--json", "--progress"]
+            },
+            "scan": {
+                "summary": "Analyze silences & visual changes and emit a reusable plan JSON without encoding",
+                "flags": ["--output", "--json", "--progress", "--jobs", "--preset", "--drop", "--min", "--pad", "--pad-before", "--pad-after", "--transition-margin", "--keep-edges", "--no-visual", "--max-visual-ranges", "--cut", "--srt", "--cut-words"]
+            },
+            "apply": {
+                "summary": "Render a saved or hand-edited plan JSON without re-scanning",
+                "flags": ["--input", "--output", "--format", "--json", "--progress", "--normalize", "--no-normalize", "--normalize-amount", "--hw", "--codec", "--crf", "--encode-preset", "--crossfade", "--fast-copy", "--full-reencode", "--jobs"]
+            },
+            "doctor": {
+                "summary": "Inspect FFmpeg/ffprobe binaries, versions, hardware encoders, and config",
+                "flags": ["--json"]
+            },
+            "schema": {
+                "summary": "Print this machine-readable capability & schema JSON"
+            },
+            "completions": {
+                "summary": "Generate shell completions (bash, zsh, fish, powershell, elvish)"
+            },
+            "install-cli": {
+                "summary": "Symlink mustardy onto PATH"
+            }
+        },
+        "presets": {
+            "natural": { "dropDb": 30.0, "minPause": 0.9, "padBefore": 0.18, "padAfter": 0.18, "normalize": true, "normalizeAmount": 0.7 },
+            "tight":   { "dropDb": 24.0, "minPause": 0.45, "padBefore": 0.10, "padAfter": 0.08, "normalize": true, "normalizeAmount": 0.7 },
+            "podcast": { "dropDb": 28.0, "minPause": 0.70, "padBefore": 0.18, "padAfter": 0.14, "normalize": true, "normalizeAmount": 0.8 }
+        },
+        "outputFormats": ["media", "fcpxml", "edl"],
+        "exitCodes": {
+            "0": "success",
+            "1": "runtime / FFmpeg / I/O error",
+            "2": "invalid arguments or plan JSON",
+            "3": "unsupported input (e.g. no audio track)",
+            "130": "interrupted (Ctrl-C)"
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&doc)?);
+    Ok(())
+}
+
 fn run_doctor(cmd: DoctorCmd, cfg_path: Option<PathBuf>) -> CoreResult<()> {
     let ffmpeg_bin = ffmpeg::resolve_bin("ffmpeg");
     let ffprobe_bin = ffmpeg::resolve_bin("ffprobe");
-    let ffmpeg_ver = ffmpeg::binary_version("ffmpeg");
-    let ffprobe_ver = ffmpeg::binary_version("ffprobe");
-    let listed_hw = ffmpeg::listed_hw_encoders();
+    let (ffmpeg_ver, ffprobe_ver, listed_hw, working_hw) = std::thread::scope(|scope| {
+        let h_ff = scope.spawn(|| ffmpeg::binary_version("ffmpeg"));
+        let h_fp = scope.spawn(|| ffmpeg::binary_version("ffprobe"));
+        let h_lh = scope.spawn(ffmpeg::listed_hw_encoders);
+        let h_wh = scope.spawn(ffmpeg::detect_working_hw_encoder);
+        (
+            h_ff.join().unwrap_or_else(|_| Err(CoreError::msg("doctor thread panicked"))),
+            h_fp.join().unwrap_or_else(|_| Err(CoreError::msg("doctor thread panicked"))),
+            h_lh.join().unwrap_or_default(),
+            h_wh.join().ok().flatten(),
+        )
+    });
     let working_hw = if ffmpeg_ver.is_ok() {
-        ffmpeg::detect_working_hw_encoder()
+        working_hw
     } else {
         None
     };
@@ -1555,6 +1635,10 @@ mod tests {
         assert!(matches!(
             parse(&["doctor", "--json"]).unwrap().command,
             Command::Doctor(_)
+        ));
+        assert!(matches!(
+            parse(&["schema"]).unwrap().command,
+            Command::Schema
         ));
         assert!(matches!(
             parse(&["completions", "zsh"]).unwrap().command,

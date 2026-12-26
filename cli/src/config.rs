@@ -24,6 +24,7 @@ pub struct UserConfig {
     pub crf: Option<u8>,
     pub encode_preset: Option<String>,
     pub crossfade_ms: Option<f64>,
+    pub smart_cut: Option<bool>,
     pub jobs: Option<usize>,
 }
 

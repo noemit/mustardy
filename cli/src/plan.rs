@@ -142,10 +142,6 @@ impl CutPlan {
                 },
                 rationale: "Loaded from plan.".to_string(),
                 origin: c.origin.clone().or_else(|| Some("plan".to_string())),
-                text: None,
-                style: None,
-                pan: None,
-                rate: None,
             })
             .collect()
     }
@@ -258,10 +254,6 @@ pub fn parse_cut_range(spec: &str, duration: f64) -> CoreResult<Change> {
         label: format!("Manual cut {spec}"),
         rationale: "Specified via --cut.".to_string(),
         origin: Some("manual".to_string()),
-        text: None,
-        style: None,
-        pan: None,
-        rate: None,
     })
 }
 
@@ -322,10 +314,6 @@ pub fn cuts_from_srt(srt_path: &Path, targets: &[String], duration: f64) -> Core
                     label: format!("Cut transcript match '{word}'"),
                     rationale: format!("Matched SRT cue: {}", lines[time_idx + 1..].join(" ")),
                     origin: Some("srt".to_string()),
-                    text: None,
-                    style: None,
-                    pan: None,
-                    rate: None,
                 });
             }
         }

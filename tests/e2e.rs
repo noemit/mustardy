@@ -230,10 +230,6 @@ fn e2e_chunked_parallel_export_over_50_segments() {
             label: "cut".into(),
             rationale: "".into(),
             origin: Some("silence".into()),
-            text: None,
-            style: None,
-            pan: None,
-            rate: None,
         });
     }
 
@@ -377,6 +373,231 @@ fn e2e_cli_scan_apply_nle_and_doctor() {
         .output()
         .expect("batch skip");
     assert!(second.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_ffmpeg_decodes_cleanly(path: &Path) {
+    let out = Command::new(resolve_bin("ffmpeg"))
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-i",
+            &path.to_string_lossy(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg decode verify");
+    assert!(
+        out.status.success(),
+        "ffmpeg decode failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "expected empty decode stderr for {}, got: {stderr}",
+        path.display()
+    );
+}
+
+#[test]
+fn e2e_smart_cut_bframes_and_nobframes_decode_cleanly() {
+    let demo = repo_root().join("demo.mp4");
+    let dir = scratch_dir("smart-cut");
+
+    // 1. demo.mp4 (has_b_frames=2) via Smart Cut + decode check
+    if demo.is_file() {
+        let out_demo = dir.join("demo-smart.mp4");
+        let out = Command::new(cli_bin())
+            .args([
+                "trim",
+                &demo.to_string_lossy(),
+                "-o",
+                &out_demo.to_string_lossy(),
+                "-v",
+            ])
+            .output()
+            .expect("trim demo smart cut");
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("export (smart-cut) done"),
+            "expected Smart Cut on demo.mp4, got:\n{stderr}"
+        );
+        assert_ffmpeg_decodes_cleanly(&out_demo);
+        let m = ffmpeg::probe(&out_demo.to_string_lossy()).unwrap();
+        assert!(m.has_video && m.has_audio);
+        assert!((m.duration - 9.22).abs() < 0.35, "got {}", m.duration);
+    }
+
+    // 2. Generated 20s 720p clips (with B-frames and without B-frames)
+    for (name, bf) in [("bframes", "2"), ("nobframes", "0")] {
+        let src = dir.join(format!("{name}.mp4"));
+        let out = dir.join(format!("{name}-smart.mp4"));
+        let gen = Command::new(resolve_bin("ffmpeg"))
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=30:d=20",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=48000:d=20",
+                "-af",
+                "volume=enable='between(t,4,7)+between(t,12,15)':volume=0.0001",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-keyint_min",
+                "60",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                bf,
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-aac_coder",
+                "fast",
+                &src.to_string_lossy(),
+            ])
+            .status()
+            .expect("gen smart cut test clip");
+        assert!(gen.success());
+
+        let trim = Command::new(cli_bin())
+            .args([
+                "trim",
+                &src.to_string_lossy(),
+                "-o",
+                &out.to_string_lossy(),
+                "--no-visual",
+                "-v",
+            ])
+            .output()
+            .expect("trim smart cut");
+        assert!(trim.status.success());
+        let stderr = String::from_utf8_lossy(&trim.stderr);
+        assert!(
+            stderr.contains("export (smart-cut) done"),
+            "expected Smart Cut on {name}, got:\n{stderr}"
+        );
+        assert_ffmpeg_decodes_cleanly(&out);
+        let m = ffmpeg::probe(&out.to_string_lossy()).unwrap();
+        assert!(m.has_video && m.has_audio);
+        assert!(m.duration > 13.5 && m.duration < 15.5, "{name} got {}", m.duration);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_fast_copy_and_full_reencode_on_demo_mp4() {
+    let demo = repo_root().join("demo.mp4");
+    if !demo.is_file() {
+        return;
+    }
+    let dir = scratch_dir("fastcopy-reenc");
+    let out_fc = dir.join("demo-fastcopy.mp4");
+    let out_re = dir.join("demo-reencode.mp4");
+
+    let st_fc = Command::new(cli_bin())
+        .args([
+            "trim",
+            &demo.to_string_lossy(),
+            "-o",
+            &out_fc.to_string_lossy(),
+            "--fast-copy",
+            "--no-visual",
+            "-q",
+        ])
+        .status()
+        .expect("fast-copy");
+    assert!(st_fc.success());
+    assert_ffmpeg_decodes_cleanly(&out_fc);
+    let m_fc = ffmpeg::probe(&out_fc.to_string_lossy()).unwrap();
+    assert!(
+        m_fc.duration <= 14.1,
+        "fast-copy duration should not exceed input + 1 AAC frame (got {:.2}s)",
+        m_fc.duration
+    );
+
+    let st_re = Command::new(cli_bin())
+        .args([
+            "trim",
+            &demo.to_string_lossy(),
+            "-o",
+            &out_re.to_string_lossy(),
+            "--full-reencode",
+            "--no-visual",
+            "-q",
+        ])
+        .status()
+        .expect("full-reencode");
+    assert!(st_re.success());
+    assert_ffmpeg_decodes_cleanly(&out_re);
+    let m_re = ffmpeg::probe(&out_re.to_string_lossy()).unwrap();
+    assert!((m_re.duration - 9.22).abs() < 0.35, "got {}", m_re.duration);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_schema_and_smart_cut_audio_copy() {
+    let sch = Command::new(cli_bin())
+        .args(["schema"])
+        .output()
+        .expect("run schema");
+    assert!(sch.status.success());
+    let sch_json: serde_json::Value = serde_json::from_slice(&sch.stdout).expect("schema json");
+    assert_eq!(sch_json["name"], "mustardy");
+    assert_eq!(sch_json["schemaVersion"], 1);
+    assert!(sch_json["commands"]["trim"].is_object());
+
+    let demo = repo_root().join("demo.mp4");
+    if !demo.is_file() {
+        return;
+    }
+    let dir = scratch_dir("smart-acopy");
+    let out = dir.join("demo-acopy.mp4");
+    let trim = Command::new(cli_bin())
+        .args([
+            "trim",
+            &demo.to_string_lossy(),
+            "-o",
+            &out.to_string_lossy(),
+            "--no-normalize",
+            "--crossfade",
+            "0",
+            "--no-visual",
+            "-v",
+        ])
+        .output()
+        .expect("trim smart cut audio copy");
+    assert!(trim.status.success());
+    let stderr = String::from_utf8_lossy(&trim.stderr);
+    assert!(
+        stderr.contains("export (smart-cut) done"),
+        "expected Smart Cut on audio-copy path, got:\n{stderr}"
+    );
+    assert_ffmpeg_decodes_cleanly(&out);
+    let m = ffmpeg::probe(&out.to_string_lossy()).unwrap();
+    assert!(m.has_video && m.has_audio);
+    assert!((m.duration - 9.22).abs() < 0.35, "got {}", m.duration);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -9,7 +9,7 @@ ARCH="$(uname -m)"
 
 case "$OS" in
   Darwin) OS_PART="apple-darwin" ;;
-  Linux)  OS_PART="unknown-linux-gnu" ;;
+  Linux)  OS_PART="unknown-linux-musl" ;;
   *)
     echo "mustardy: unsupported OS '$OS' (supported: macOS, Linux)" >&2
     exit 1

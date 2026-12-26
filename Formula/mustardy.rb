@@ -1,7 +1,7 @@
 class Mustardy < Formula
-  desc "Fast offline Rust + FFmpeg CLI that trims silences from video & audio"
+  desc "Fast offline CLI & agent tool that trims silences from video & audio"
   homepage "https://mustardy.com"
-  version "0.2.0"
+  version "0.3.0"
   license "MIT"
 
   depends_on "ffmpeg"
@@ -18,10 +18,10 @@ class Mustardy < Formula
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-aarch64-unknown-linux-musl.tar.gz"
       sha256 "193b6a43bf09e776f59ed4f04264749c32dcd2d94613158b276037c2405e52e3"
     else
-      url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-x86_64-unknown-linux-musl.tar.gz"
       sha256 "0a4d428c4028223a7533ca22f2c66db46b0e21deaac4ab8ed2d4f6fb182b7806"
     end
   end

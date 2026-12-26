@@ -1,8 +1,5 @@
-//! Silence detection and cut planning shared by the CLI and desktop shell.
-//!
-//! Mirrors `src/lib/silence.ts` (`envelopeFromSamples` / `silencesFromEnvelope`)
-//! and `src/lib/edits.ts` (`silenceCuts`) while also returning audio diagnostics
-//! (`AudioStats`) and supporting asymmetric padding + clean edge trimming.
+//! Silence detection and cut planning with audio diagnostics (`AudioStats`),
+//! asymmetric padding, visual-change protection, and clean edge trimming.
 
 use crate::{AudioEnvelope, AudioStats, Change, SilenceRange, round3};
 
@@ -304,17 +301,13 @@ pub fn silence_cuts_with_options(
                 label,
                 rationale,
                 origin: Some("silence".to_string()),
-                text: None,
-                style: None,
-                pan: None,
-                rate: None,
             });
         }
     }
     out
 }
 
-/// Build silence trims (symmetric padding, preserves exact desktop-app behavior).
+/// Build silence trims with symmetric padding.
 pub fn silence_cuts(
     ranges: &[SilenceRange],
     visuals: &[Vec<f64>],

@@ -113,7 +113,7 @@ pub fn debug(msg: &str) {
     write_to_file(msg);
 }
 
-/// Backwards-compatible log entry point used by core and the Tauri shell.
+/// Convenience alias for `debug`.
 pub fn line(msg: &str) {
     debug(msg);
 }

@@ -1,16 +1,17 @@
-//! Mustardy core — everything except the Tauri shell.
-//!
-//! This crate intentionally has **no tauri imports** so it can be built and
-//! tested headlessly.
+//! Mustardy core — offline silence-trimming and audio/video editing engine
+//! powering the Mustardy CLI and agent tool.
 
+pub mod audio_dsp;
 pub mod cli;
 pub mod config;
 pub mod ffmpeg;
 pub mod log;
+pub mod mp4;
 pub mod nle;
 pub mod plan;
 pub mod progress;
 pub mod silence;
+pub mod smartcut;
 pub mod visual;
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,7 @@ pub struct AudioStats {
     pub low_contrast: bool,
 }
 
-/// One edit mark (mirrors `Change` in src/types.ts).
+/// One edit mark (a cut range on the timeline).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Change {
     pub id: String,
@@ -85,19 +86,6 @@ pub struct Change {
     pub rationale: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pan: Option<Pan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Pan {
-    pub kind: String,
 }
 
 fn default_normalize_amount() -> f64 {
@@ -136,6 +124,8 @@ pub struct ExportOptions {
     pub crossfade_ms: f64,
     /// Keyframe-snapped stream copy (much faster, less frame-accurate).
     pub fast_copy: bool,
+    /// Lossless H.264 stream-copy + parallel boundary re-encode for MP4s (default: true).
+    pub smart_cut: bool,
     /// Parallel worker count for chunked exports (0 = auto).
     pub jobs: usize,
     /// Optional explicit temp directory (defaults to a hidden dir next to output).
@@ -150,13 +140,14 @@ impl Default for ExportOptions {
             preset: "veryfast".to_string(),
             crossfade_ms: 8.0,
             fast_copy: false,
+            smart_cut: true,
             jobs: 0,
             temp_dir: None,
         }
     }
 }
 
-/// FFmpeg export progress, streamed to the frontend as `export-progress`.
+/// Export progress update emitted during rendering.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportProgress {
     pub progress: u32,
