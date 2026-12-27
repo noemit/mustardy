@@ -7,6 +7,18 @@ description: Fast offline CLI and agent tool to trim silences, dead air, and fil
 
 Use `mustardy` whenever you need to remove dead air, tighten pacing, normalize speech (`-16 LUFS`), cut manual ranges or SRT filler words, or generate `.fcpxml` / `.edl` timelines from video or audio files offline.
 
+## Install
+
+If `mustardy` is not on `PATH` yet:
+
+```bash
+# macOS & static Linux (musl), no Rust required:
+curl -fsSL https://raw.githubusercontent.com/noemit/mustardy/main/install.sh | sh
+
+# or via cargo-binstall (macOS, Linux, Windows):
+cargo binstall -y mustardy
+```
+
 ## Preflight
 
 Check FFmpeg availability and environment:
