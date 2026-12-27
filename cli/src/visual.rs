@@ -159,7 +159,7 @@ where
         .collect();
 
     // Batch up to 12 coalesced spans per FFmpeg process so startup cost is amortized.
-    let batch_size = span_specs.len().div_ceil(workers).min(12).max(1);
+    let batch_size = span_specs.len().div_ceil(workers).clamp(1, 12);
     let batches: Vec<&[(usize, f64, f64, f64)]> = span_specs.chunks(batch_size).collect();
     let next_batch = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(skipped_short);

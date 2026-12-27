@@ -9,20 +9,20 @@ class Mustardy < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "3a11704d8ba8b3b3bcc9dedc0d28b355d27ffe3939bb06cedf6a64177efe568f"
+      sha256 "a575896980b6bc11334b5636cde1853898e557d11dfc8a14972c1b067c4f07f3"
     else
       url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "759c9b2c2a8ab121630fa1869b37fb7ce81fb738517ecfa838366c9df9908908"
+      sha256 "a736ec6efc4f6d384c6882526b0b129dc92f8f22d121d7ec12193346d5161d19"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "193b6a43bf09e776f59ed4f04264749c32dcd2d94613158b276037c2405e52e3"
+      sha256 "b0eca002680c21409614e55fcffaa5b8d7c185fdad35a6ab91a882c86a62ca23"
     else
       url "https://github.com/noemit/mustardy/releases/download/v#{version}/mustardy-v#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "0a4d428c4028223a7533ca22f2c66db46b0e21deaac4ab8ed2d4f6fb182b7806"
+      sha256 "7f9125ab70ef41047346a771c65e6ab8fd4541b60001fc9fe03a74c6f71f27e1"
     end
   end
 

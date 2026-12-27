@@ -29,15 +29,15 @@ pub struct DecodedAudio {
     pub channels: usize,
 }
 
-fn open_symphonia(
-    path: &str,
-) -> Option<(
+type SymphoniaHandle = (
     Box<dyn symphonia::core::formats::FormatReader>,
     u32,
     Box<dyn symphonia::core::codecs::Decoder>,
     u32,
     usize,
-)> {
+);
+
+fn open_symphonia(path: &str) -> Option<SymphoniaHandle> {
     let file = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();

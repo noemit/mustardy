@@ -172,6 +172,7 @@ fn slice_source_audio_samples(
     (out, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_audio_m4a(
     ffmpeg: &str,
     input: &str,
@@ -355,11 +356,9 @@ where
     let mut max_delay = 0i32;
     for &(s, _) in &gop_spans {
         let mut min_c = i32::MAX;
-        for j in s..v.samples.len() {
-            min_c = min_c.min(v.samples[j].ctts);
-            if j > s + 16 {
-                break;
-            }
+        let lim = (s + 17).min(v.samples.len());
+        for sample in &v.samples[s..lim] {
+            min_c = min_c.min(sample.ctts);
         }
         if min_c != i32::MAX {
             max_delay = max_delay.max(v.samples[s].ctts - min_c);
@@ -376,8 +375,7 @@ where
         let mut last_dur = v.samples[e_idx].duration.max(1);
 
         let start_s = pts_sec(s_idx);
-        for j in s_idx..=e_idx {
-            let s = &v.samples[j];
+        for s in &v.samples[s_idx..=e_idx] {
             if s.pts > max_pts {
                 max_pts = s.pts;
                 last_dur = s.duration.max(1);
@@ -651,7 +649,7 @@ where
 
         // 2. Video boundary encode workers (batch up to 8 spans per ffmpeg invocation)
         if !encode_jobs.is_empty() {
-            let chunk_size = encode_jobs.len().div_ceil(workers).min(8).max(1);
+            let chunk_size = encode_jobs.len().div_ceil(workers).clamp(1, 8);
             let batches: Vec<&[(usize, f64, f64)]> = encode_jobs.chunks(chunk_size).collect();
             for batch in batches {
                 let first_err_ref = &first_err;
@@ -761,8 +759,8 @@ where
     for piece in &pieces {
         if let VideoPiece::Copy { start_idx, end_idx } = *piece {
             let mut min_c = i32::MAX;
-            for j in start_idx..=end_idx.min(start_idx + 16) {
-                min_c = min_c.min(v.samples[j].ctts);
+            for sample in &v.samples[start_idx..=end_idx.min(start_idx + 16)] {
+                min_c = min_c.min(sample.ctts);
             }
             if min_c != i32::MAX {
                 max_delay = max_delay.max(v.samples[start_idx].ctts - min_c);
@@ -782,8 +780,7 @@ where
                 ..
             } => {
                 let orig_ctts0 = v.samples[start_idx].ctts;
-                for j in start_idx..=end_idx {
-                    let s = &v.samples[j];
+                for s in &v.samples[start_idx..=end_idx] {
                     v_samples_out.push(OutputSample {
                         source_id: 0,
                         offset: s.offset,

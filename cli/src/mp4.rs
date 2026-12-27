@@ -600,10 +600,8 @@ fn parse_moov(moov: &[u8], file_size: u64) -> CoreResult<Option<Mp4Index>> {
                             video = Some(trak);
                         }
                     }
-                    b"soun" => {
-                        if audio.is_none() {
-                            audio = Some(trak);
-                        }
+                    b"soun" if audio.is_none() => {
+                        audio = Some(trak);
                     }
                     _ => {}
                 }
@@ -1510,6 +1508,7 @@ fn build_co64(chunks: &[&ChunkPlan]) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trak(
     track_id: u32,
     movie_timescale: u32,
@@ -1765,7 +1764,7 @@ pub fn write_mp4_from_tracks(
 
     let mut src_files: Vec<File> = sources
         .iter()
-        .map(|p| File::open(p))
+        .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
     let mut copy_buf = vec![0u8; 128 * 1024];
 
