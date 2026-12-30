@@ -1,6 +1,6 @@
 [package]
 name = "mustardy"
-version = "0.3.0"
+version = "0.3.1"
 description = "Fast offline CLI & agent tool that trims silences from video and audio"
 authors = ["Mustardy"]
 license = "MIT"
